@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+isolated_state/
+release/
+build_pyinstaller/
+web/node_modules/
+web/dist/
+web/upstream_refs/
+*.tsbuildinfo
+.env*
+docs/screenshots/
+docs/TEST-REPORT-AND-LIMITATIONS.md

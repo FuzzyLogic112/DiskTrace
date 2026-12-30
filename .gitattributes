@@ -1,0 +1,12 @@
+# 确保 GitHub 仓库右侧底部 Languages 准确反映真实主力编程语言 (Python + TypeScript)
+*.md linguist-documentation
+docs/** linguist-documentation
+assets/** linguist-vendored
+web/pnpm-lock.yaml linguist-vendored
+*.json linguist-documentation
+*.css linguist-detectable=false
+*.html linguist-detectable=false
+*.bat linguist-detectable=false
+disktrace/**/*.py linguist-detectable=true
+web/src/**/*.ts linguist-detectable=true
+web/src/**/*.tsx linguist-detectable=true
