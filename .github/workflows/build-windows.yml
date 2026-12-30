@@ -3,7 +3,7 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: ['feature/v1.1.0']
+    branches: ['feature/v1.1.1']
 permissions:
   contents: read
 jobs:
@@ -53,7 +53,7 @@ jobs:
       - name: Verify checksums
         shell: pwsh
         run: |
-          Get-Content release/SHA256SUMS-v1.1.0.txt | ForEach-Object {
+          Get-Content release/SHA256SUMS-v1.1.1.txt | ForEach-Object {
             $hash, $name = $_ -split '  ', 2
             if ((Get-FileHash (Join-Path 'release' $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
               throw "Checksum failed for $name"
@@ -63,8 +63,8 @@ jobs:
         with:
           name: disktrace-windows-x64
           path: |
-            release/DiskTrace-v1.1.0-Windows-x64-Portable.zip
-            release/DiskTrace-v1.1.0-Windows-x64-Setup.exe
-            release/SHA256SUMS-v1.1.0.txt
+            release/DiskTrace-v1.1.1-Windows-x64-Portable.zip
+            release/DiskTrace-v1.1.1-Windows-x64-Setup.exe
+            release/SHA256SUMS-v1.1.1.txt
           if-no-files-found: error
           retention-days: 7

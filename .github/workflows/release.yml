@@ -1,7 +1,7 @@
 name: Publish verified Windows pre-release
 on:
   push:
-    tags: ['v1.1.0']
+    tags: ['v1.1.1']
 permissions:
   contents: read
 jobs:
@@ -27,13 +27,13 @@ jobs:
       - name: Check version and release artifact integrity
         run: |
           python -c 'from disktrace import __version__; import os; assert os.environ["GITHUB_REF_NAME"] == "v" + __version__'
-          (cd artifacts && sha256sum -c SHA256SUMS-v1.1.0.txt && python -m zipfile -t DiskTrace-v1.1.0-Windows-x64-Portable.zip)
+          (cd artifacts && sha256sum -c SHA256SUMS-v1.1.1.txt && python -m zipfile -t DiskTrace-v1.1.1-Windows-x64-Portable.zip)
       - name: Publish only after build and smoke tests pass (pre-release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" --verify-tag --prerelease --title "DiskTrace v1.1.0 (Windows preview)" \
-            --notes "云端 Windows 验证通过后的预发布；真实物理磁盘、热插拔、实机安全及系统计划仍待 Codex 本地独立验收。下载后核对 SHA256SUMS。" \
-            artifacts/DiskTrace-v1.1.0-Windows-x64-Portable.zip \
-            artifacts/DiskTrace-v1.1.0-Windows-x64-Setup.exe \
-            artifacts/SHA256SUMS-v1.1.0.txt
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --prerelease --title "DiskTrace v1.1.1 (Windows preview)" \
+            --notes "修复自选目录定位、离线目标处理、归档恢复校验、净释放量及计划注册失败后的重试。Windows 10 隔离样本验证通过。系统自动唤醒、真实热插拔及 Windows 11 仍待验证。请先核对 SHA256SUMS。" \
+            artifacts/DiskTrace-v1.1.1-Windows-x64-Portable.zip \
+            artifacts/DiskTrace-v1.1.1-Windows-x64-Setup.exe \
+            artifacts/SHA256SUMS-v1.1.1.txt

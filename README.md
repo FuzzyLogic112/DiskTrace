@@ -1,10 +1,10 @@
-# 盘迹 DiskTrace v1.1.0 · Windows 中文离线磁盘管家
+# 盘迹 DiskTrace v1.1.1 · Windows 中文离线磁盘管家
 
 **Windows x64｜原生 WebView2 桌面窗口｜免登录、无 AI、零遥测｜预发布候选**
 
 [![CI](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/ci.yml/badge.svg)](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/ci.yml) [![Windows build](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/build-windows.yml/badge.svg)](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/build-windows.yml) [![Release](https://img.shields.io/github/v/release/FuzzyLogic112/DiskTrace?include_prereleases)](https://github.com/FuzzyLogic112/DiskTrace/releases)
 
-> v1.1.0 仍以安全为第一优先级。真实磁盘默认只读；只在明确预览、授权、验证备份和再次核对文件身份后才允许受保护的操作。请先阅读 [已知限制](docs/KNOWN-ISSUES.md)，不要用个人重要数据试验预发布版本。真实硬件验收尚未完成。
+> v1.1.1 仍以安全为第一优先级。真实磁盘默认只读；只在明确预览、授权、验证备份和再次核对文件身份后才允许受保护的操作。请先阅读 [已知限制](docs/KNOWN-ISSUES.md)，不要用个人重要数据试验预发布版本。详见 [Windows 实机验收记录](docs/WINDOWS-QA-1.1.1.md)。
 
 ![v1.1.0 实际沙箱服务截图，仅虚构磁盘数据，浏览器预览](docs/screenshots/v1.1.0-sandbox.png)
 

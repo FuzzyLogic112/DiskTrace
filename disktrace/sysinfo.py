@@ -8,7 +8,9 @@ import json
 import os
 import stat
 import subprocess
+import threading
 import time
+from functools import lru_cache
 from ctypes import wintypes
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -158,6 +160,7 @@ def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str
     if os.name != "nt":
         return letter_to_part, disk_map
     ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$p = Get-Partition -ErrorAction SilentlyContinue | "
         "Select-Object DiskNumber, PartitionNumber, DriveLetter, Guid, Size; "
         "$d = Get-Disk -ErrorAction SilentlyContinue | "
@@ -166,7 +169,9 @@ def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str
     )
     try:
         proc = subprocess.run(
-            ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            creationflags=subprocess.CREATE_NO_WINDOW,
             capture_output=True,
             text=True,
             timeout=6,
@@ -244,6 +249,16 @@ def live_volume_guid_serial(path: Path) -> Tuple[str, str]:
     return (guid, serial) if dtype in (2, 3) else ("", "")
 
 
+_disk_map_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _disk_map_for_topology(identities: tuple, interval: int):
+    # Only cache the slow PowerShell partition/model lookup. Live mount
+    # identity, free space, authorization and write checks are never cached.
+    return _query_windows_physical_disks()
+
+
 def discover_system_volumes(
     virtual_volumes: Optional[List[Dict[str, Any]]] = None,
     custom_dirs: Optional[List[Dict[str, Any]]] = None,
@@ -251,16 +266,18 @@ def discover_system_volumes(
 ) -> List[VolumeIdentity]:
     """枚举全部本机卷（只读枚举）+ 注册的隔离测试卷 + 指定自选目录"""
     results: List[VolumeIdentity] = []
-    letter_to_part, disk_map = _query_windows_physical_disks() if include_real else ({}, {})
+    letter_to_part, disk_map = {}, {}
 
     if include_real and os.name == "nt":
         bitmask = ctypes.windll.kernel32.GetLogicalDrives()
-        for idx in range(26):
-            if not (bitmask & (1 << idx)):
-                continue
-            letter = chr(ord("A") + idx)
+        mounted = {chr(65 + i): _get_win32_volume_info(chr(65 + i) + ":\\")
+                   for i in range(26) if bitmask & (1 << i)}
+        identities = tuple((letter, info[0], info[3], info[4]) for letter, info in mounted.items())
+        with _disk_map_lock:
+            letter_to_part, disk_map = _disk_map_for_topology(identities, int(time.monotonic() // 30))
+        for letter, info in mounted.items():
             root = f"{letter}:\\"
-            vol_guid, label, fs_type, serial_hex, dtype_code = _get_win32_volume_info(root)
+            vol_guid, label, fs_type, serial_hex, dtype_code = info
             dtype_key, dtype_label = DRIVE_TYPES.get(dtype_code, ("unknown", "未知设备"))
 
             part = letter_to_part.get(letter, {})
@@ -391,7 +408,7 @@ def discover_system_volumes(
             ).hexdigest()[:16]
         )
         total_b, free_b, used_b = 0, 0, 0
-        phys_id = "phys-custom"
+        phys_id = "phys-unknown-custom"
         if exists:
             try:
                 import shutil
@@ -474,7 +491,8 @@ def get_system_runtime_conditions(overrides: Optional[Dict[str, Any]] = None) ->
         # 3. 轻量检查进程列表是否含常见全屏游戏
         try:
             proc = subprocess.run(
-                ["tasklist", "/NH", "/FO", "CSV"],
+                [str(Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"), "/NH", "/FO", "CSV"],
+                creationflags=subprocess.CREATE_NO_WINDOW,
                 capture_output=True,
                 text=True,
                 timeout=3,

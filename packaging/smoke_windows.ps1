@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$version = '1.1.0'
+$version = '1.1.1'
 $release = Join-Path $PSScriptRoot '..\release'
 $exe = Join-Path $release "DiskTrace-v$version-Windows-x64-Portable\DiskTrace.exe"
 $setup = Join-Path $release "DiskTrace-v$version-Windows-x64-Setup.exe"

@@ -1027,6 +1027,8 @@ class StorageDB:
                 "gross_freed_bytes": int(row["total_gross_freed"]),
                 "backup_occupied_bytes": int(brow["active_backup_bytes"]),
                 "historical_backup_bytes": int(row["total_backup_bytes"]),
-                "net_freed_bytes": int(row["total_gross_freed"]) - int(brow["active_backup_bytes"]),
+                # Active archives include manual backups and other disks. The
+                # operation log already accounts for reuse and manifest bytes.
+                "net_freed_bytes": int(row["total_net_freed"]),
                 "active_backups": int(brow["active_backups"]),
             }

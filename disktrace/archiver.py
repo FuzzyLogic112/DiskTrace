@@ -36,6 +36,14 @@ def _safe_arcname(index: int, rel_path: str) -> str:
     return "files/" + "/".join(safe_rel_parts(rel_path))
 
 
+def _existing_parent(path: Path) -> Path:
+    """Stop at the filesystem root even if the drive has disappeared."""
+    for candidate in (path, *path.parents):
+        if candidate.exists():
+            return candidate
+    raise SafetyAbortError("TARGET_OFFLINE", "目标位置已离线，无法确定有效父目录。")
+
+
 def _check_target_destination(
     target_dir: Path,
     source_volume: Dict[str, Any],
@@ -66,9 +74,7 @@ def _check_target_destination(
     require_real_windows(matched_target_vol)
     fingerprint_volume(matched_target_vol)
     try:
-        existing = target
-        while not existing.exists():
-            existing = existing.parent
+        existing = _existing_parent(target)
         with pin_directory(existing, real=not matched_target_vol.get("is_virtual_test")):
             safe_path(target, missing_ok=True).mkdir(parents=True, exist_ok=True)
         safe_path(target)
@@ -506,6 +512,15 @@ def _content_signature(files: list[dict[str, Any]]) -> str:
 
 
 def _read_manifest(backup_rec: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+    try:
+        return _validated_manifest(backup_rec)
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
+        raise SafetyAbortError("MANIFEST_CORRUPT", "备份清单损坏或内容不完整。请检查同名清单文件。") from exc
+    except OSError as exc:
+        raise SafetyAbortError("MANIFEST_UNAVAILABLE", "无法读取备份清单，请检查设备状态和文件权限。") from exc
+
+
+def _validated_manifest(backup_rec: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
     apath = safe_path(backup_rec["archive_path"])
     mpath = safe_path(backup_rec["manifest_path"])
     if apath.parent != mpath.parent or apath.name != f"{backup_rec['backup_id']}.{backup_rec['archive_format']}" or mpath.name != f"{backup_rec['backup_id']}.manifest.json":
@@ -590,6 +605,9 @@ def verify_backup_archive(
         raw, doc = _read_manifest(backup_rec)
         files = doc["files"]
         encrypted = bool(backup_rec["encrypted"])
+        # Never forward an unrelated password from a previous UI operation to 7z.
+        if not encrypted:
+            password = None
         if encrypted and not password:
             return {"ok":False,"code":"PASSWORD_REQUIRED","error":"该备份需要密码。"}
         if backup_rec["archive_format"] == "zip":
@@ -955,8 +973,8 @@ def _restore_from_backup_inner(
     targets_to_restore = [
         mf for mf in manifest_files if (selected_set is None or mf["arcname"] in selected_set)
     ]
-    if not targets_to_restore:
-        raise SafetyAbortError("NO_FILES_SELECTED", "未选择任何需要恢复的文件。")
+    if not targets_to_restore or (selected_set is not None and len(targets_to_restore) != len(selected_set)):
+        raise SafetyAbortError("NO_FILES_SELECTED", "恢复文件选择为空或包含未知成员。")
 
     # 确定目标根基目录并核验卷身份与越界边界
     if custom_target_dir is not None:
@@ -991,14 +1009,18 @@ def _restore_from_backup_inner(
     if not matched or not matched.get("is_supported"):
         raise SafetyAbortError("TARGET_OFFLINE","目标卷不可访问。")
     real = not matched.get("is_virtual_test")
-    target_fingerprint=fingerprint_volume(matched)
     if real:
         if not allow_real_volume_write: raise SafetyAbortError("ISOLATION_GUARD_BLOCKED","真实恢复需要确认。")
         require_real_windows(matched)
-        fingerprint_volume(matched)
-    ancestor=base_root
-    while not ancestor.exists(): ancestor=ancestor.parent
+    target_fingerprint = fingerprint_volume(matched)
+
+    def verify_destination() -> None:
+        if fingerprint_volume(matched) != target_fingerprint:
+            raise SafetyAbortError("IDENTITY_CHANGED", "恢复目标卷或目录身份已改变，已拒绝写入。")
+
+    ancestor = _existing_parent(base_root)
     with pin_directory(ancestor,real=real):
+        verify_destination()
         safe_path(base_root,missing_ok=True).mkdir(parents=True,exist_ok=True)
 
     with pin_directory(base_root,real=real):
@@ -1008,6 +1030,8 @@ def _restore_from_backup_inner(
 
         fmt = backup_rec["archive_format"].lower()
         encrypted = bool(backup_rec.get("encrypted"))
+        if not encrypted:
+            password = None
         apath = Path(backup_rec["archive_path"])
 
         with tempfile.TemporaryDirectory(prefix="dt_restore_") as extract_tmp:
@@ -1102,9 +1126,9 @@ def _restore_from_backup_inner(
                         validate_write_target(final_dest,real=True)
                         if any(final_dest.is_relative_to(Path(b["archive_path"]).parent) for b in db.list_backups()):
                             raise SafetyAbortError("UNSAFE_TARGET","不能将文件恢复至备份仓。")
-                    anc=final_dest.parent
-                    while not anc.exists(): anc=anc.parent
+                    anc = _existing_parent(final_dest.parent)
                     with pin_directory(anc,real=real):
+                        verify_destination()
                         safe_path(final_dest.parent,base_root,missing_ok=True).mkdir(parents=True,exist_ok=True)
                     with pin_directory(final_dest.parent,real=real):
                         # Same-directory staging, then atomic no-clobber commit.
@@ -1115,7 +1139,9 @@ def _restore_from_backup_inner(
                             restored_sha = compute_full_sha256(staged)
                             if restored_sha != mf["sha256"]:
                                 raise OSError("落盘后 SHA-256 校验不一致")
-                            os.utime(staged, (time.time(), float(mf["mtime"])))
+                            mtime_ns = int(mf["mtime_ns"]) if "mtime_ns" in mf else int(float(mf["mtime"]) * 1e9)
+                            os.utime(staged, ns=(time.time_ns(), mtime_ns))
+                            verify_destination()
                             if conflict_policy == "overwrite":
                                 os.replace(staged, final_dest)
                             elif os.name == "nt":

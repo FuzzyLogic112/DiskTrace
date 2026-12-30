@@ -677,11 +677,11 @@ export default function App() {
                     <span>{formatBytes(overview.stats.gross_freed_bytes)}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>活跃备份扣除</span>
-                    <span className="text-[var(--warn)]">-{formatBytes(overview.stats.backup_occupied_bytes)}</span>
+                    <span>清理时同盘备份扣除</span>
+                    <span className="text-[var(--warn)]">-{formatBytes(overview.stats.historical_backup_bytes)}</span>
                   </div>
                   <div className="flex justify-between border-t border-[var(--base-line)]/[0.06] pt-1 font-semibold text-[var(--ok)]">
-                    <span>净释放空间</span>
+                    <span>历史净释放空间</span>
                     <span>{formatBytes(overview.stats.net_freed_bytes)}</span>
                   </div>
                 </div>
@@ -1023,8 +1023,10 @@ export default function App() {
                             try {
                               const r = await apiPost('/api/custom-dirs', { path: customDirInput.trim() })
                               setCustomDirInput('')
-                              notify('ok', `已挂载自选分析目录 (${r.dir_id})`)
-                              refreshAll(r.dir_id)
+                              if (!r.volume_id) throw new Error('未识别新增目录，请重新选择。')
+                              chooseVolume(r.volume_id)
+                              await refreshAll(r.volume_id)
+                              if (currentId.current === r.volume_id) notify('ok', '已选择新增目录，可开始只读扫描。')
                             } catch (err: any) {
                               notify('err', err.message)
                             }
@@ -2451,7 +2453,7 @@ export default function App() {
 
           {/* 极简底部开源署名栏 */}
           <footer className="border-t border-[var(--base-line)]/[0.06] px-6 py-3 text-center text-[11.5px] text-[var(--ink-muted)]">
-            DiskTrace 1.1.0 · 本地运行 · <a className="underline" href="/assets/ui-notices.txt" onClick={e=>{e.preventDefault();setNavIdx(7);setNoticesOpen(true)}}>组件署名</a>
+            DiskTrace 1.1.1 · 本地运行 · <a className="underline" href="/assets/ui-notices.txt" onClick={e=>{e.preventDefault();setNavIdx(7);setNoticesOpen(true)}}>组件署名</a>
           </footer>
         </div>
       </div>

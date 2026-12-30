@@ -187,6 +187,8 @@ class DiskTraceEngine:
     def target_guard(self, path: Path, vols: List[Dict[str,Any]]) -> dict:
         existing = path
         while not existing.exists():
+            if existing.parent == existing:
+                raise SafetyAbortError("TARGET_OFFLINE", "目标盘不可访问，请重新连接后再试。")
             existing = existing.parent
         candidates=[v for v in vols if path.is_relative_to(Path(v["mount_point"]))]
         if not candidates:
@@ -451,7 +453,15 @@ def create_app(engine: DiskTraceEngine, static_dir: Optional[Path] = None) -> Fa
             is_virtual_test=is_in_sandbox,
         )
         actual=next((c["dir_id"] for c in engine.db.list_custom_dirs() if c["path"]==str(p)),did)
-        return {"ok": True, "dir_id": actual, "volumes": engine.list_all_volumes()}
+        volumes = engine.list_all_volumes()
+        # Formal directory IDs include a live identity suffix. A registration
+        # key alone cannot select a volume and would leave the old disk active.
+        volume = next((v for v in volumes if v["drive_type"] == "custom_dir"
+                       and Path(v["mount_point"]) == p
+                       and (v["volume_id"] == actual or v["volume_id"].startswith(actual + "-"))), None)
+        if not volume or not volume["is_supported"]:
+            raise SafetyAbortError("VOLUME_OFFLINE", "目录不可用，请刷新后重新选择。")
+        return {"ok": True, "dir_id": actual, "volume_id": volume["volume_id"], "volumes": volumes}
 
     @app.delete("/api/custom-dirs/{dir_id}")
     def api_remove_custom_dir(dir_id: str) -> Dict[str, Any]:

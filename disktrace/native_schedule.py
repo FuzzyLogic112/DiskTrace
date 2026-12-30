@@ -149,8 +149,17 @@ class WindowsTasks:
     CONNECT = "$s=New-Object -ComObject 'Schedule.Service';$s.Connect();$f=$s.GetFolder('\\');"
 
     def register(self, name, xml, sid):
-        self._ps(self.CONNECT + "$null=$f.RegisterTask($env:DT_NAME,$env:DT_XML,2,$env:DT_SID,$null,3,$null);",
-                 {"DT_NAME": name, "DT_XML": xml, "DT_SID": sid})
+        # Distinguish an explicit refusal from lost responses. The latter must
+        # retain the ownership marker so the user can revoke an orphaned task.
+        result = self._ps(
+            self.CONNECT +
+            "try{$null=$f.RegisterTask($env:DT_NAME,$env:DT_XML,2,$env:DT_SID,$null,3,$null)}"
+            "catch{if($_.Exception.GetBaseException().HResult -eq -2147024891){'ACCESS_DENIED'}else{throw}}",
+            {"DT_NAME": name, "DT_XML": xml, "DT_SID": sid},
+        )
+        if result == "ACCESS_DENIED":
+            _fail("WINDOWS_TASK_ACCESS_DENIED",
+                  "Windows 拒绝注册计划（0x80070005）。未开启后台执行，已保留本地计划，请检查当前账户的任务计划权限。")
 
     def remove(self, name, marker):
         # Missing task is already removed; any other COM errors are not ignored.
@@ -269,7 +278,15 @@ def enable_native(engine, schedule_id, confirmed=False, *, backend=None):
         records[sid] = rec
         engine.db.set_setting(KEY, records)
         # If OS accepted but reply did not arrive, this remains inactive and can be revoked.
-        adapter.register(name, xml, user_sid)
+        try:
+            adapter.register(name, xml, user_sid)
+        except SafetyAbortError as exc:
+            if exc.code == "WINDOWS_TASK_ACCESS_DENIED":
+                del records[sid]
+                engine.db.set_setting(KEY, records)
+                engine.db.add_log("schedule", "aborted", f"计划 [{sid}]：{exc.message}",
+                                  volume_id=sched["volume_id"])
+            raise
         rec["state"] = "active"
         engine.db.set_setting(KEY, records)
         engine.db.add_log("schedule", "ok", f"已显式开启 Windows 后台计划 [{sid}]。")
