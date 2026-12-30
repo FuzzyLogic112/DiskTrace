@@ -1,6 +1,14 @@
 """盘迹 DiskTrace V1.0 — 开源与现成 UI 组件复用清单、许可证与署名声明"""
 
-# 盘迹 DiskTrace V1.0 · 现成开源组件来源与许可证署名清单
+# 盘迹 DiskTrace · 组件来源、许可证与署名
+
+## v1.1.0 更新
+
+1.1 保留 Motion Primitives 和 Cult UI 的既有 MIT 组件及相应署名；停止使用 React Bits SpotlightCard（移除旧 vendored 源码）及 BorderBeam 的实际特效；原 1.0 声明作为历史保留。详见 [web/UI-REUSE.md](../web/UI-REUSE.md)。
+
+NSIS 安装器采用 [NSIS 官方许可证](https://nsis.sourceforge.io/License)。AES ZIP 使用 pyzipper（MIT/PSF）及 pycryptodomex（附随分发声明）；7-Zip 未修改，随包附原始 License.txt、[官方来源](https://www.7-zip.org/download.html)；发行包第三方目录提供锁定版 Python/JavaScript notices。
+
+## v1.0 历史组件清单
 
 本软件遵循用户要求「禁止从零手搓整套 UI，优先从指定来源选用适合桌面应用、许可清楚的现成组件组合改造并保留署名」，所有前端依赖、SVG 图标（Lucide）、样式与交互组件已 100% 本地化编译打包，运行时无需任何联网或 CDN。
 

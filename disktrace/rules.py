@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -276,6 +277,7 @@ def check_protected_status(
     rel_path: str,
     custom_protected: List[Dict[str, Any]],
     backup_root_dir: Optional[Path] = None,
+    *, real: bool = False,
 ) -> Optional[str]:
     """如果命中内置保护红线、自定义保护名单或备份目录，返回保护原因；否则返回 None"""
     norm_abs = normalize_match_path(abs_path)
@@ -312,7 +314,57 @@ def check_protected_status(
         if fnmatch.fnmatch(norm_rel, pat) or fnmatch.fnmatch(fname, pat):
             return item["reason"]
 
+    if real:
+        # Real folders retain their full absolute context even if the user
+        # registers a nested subdirectory as its own scan scope.
+        for item in BUILTIN_PROTECTED_PATTERNS:
+            if fnmatch.fnmatch(norm_abs, item["pattern"].lower()):
+                return item["reason"]
+        for item in custom_protected:
+            if fnmatch.fnmatch(norm_abs, item["path_pattern"].casefold().replace("\\","/")):
+                return item["reason"]
+        if any(x in norm_abs for x in (
+            "/program files/", "/program files (x86)/", "/programdata/", "/.git/", "/.aws/", "/.config/",
+            "/appdata/roaming/", "/appdata/local/microsoft/credentials/", "/appdata/local/microsoft/vault/",
+            "/onedrive/", "/icloud", "/dropbox/", "/virtualbox", "/wsl/", "/docker/", "/node_modules/",
+            "/appdata/local/packages/", "/downloads/", "/favorites/", "/videos/", "/music/",
+        )):
+            return "程序安装、用户配置、个人数据或同步目录"
+        if Path(abs_path).suffix.lower() in {
+            ".doc",".xls",".ppt",".odt",".ods",".csv",".tsv",".rtf",".jpg",".jpeg",".png",".gif",
+            ".webp",".tif",".tiff",".bmp",".mp4",".mov",".avi",".mkv",".mp3",".wav",".flac",
+            ".sqlite",".db",".dbf",".vhd",".vhdx",".ost",".pst",".env",".ovpn",".p12",".crt",
+            ".ps1",".bat",".cmd",".py",".js",".dll",".sys",".exe",".msi",".lnk",".zip",".7z",".rar"
+        }:
+            return "个人资产、数据、凭据、程序或归档文件"
+        if "/appdata/" in norm_abs and not any(real_rule_matches(abs_path,r.rule_id) for r in CLEANUP_RULES):
+            return "应用配置、状态及个人数据（仅明确可再生缓存例外）"
+        if "/windows/" in norm_abs and not real_rule_matches(abs_path, "win_temp_files") and not real_rule_matches(abs_path,"crash_dumps_and_old_logs"):
+            return "Windows 系统目录（仅已知可再生项例外）"
     return None
+
+
+def real_rule_matches(path: str, rule_id: str) -> bool:
+    """Conservative real-Windows cache predicates. Never use generic Temp/Logs
+    names under arbitrary user-created directories as automatic deletion rules."""
+    norm = normalize_match_path(path)
+    ext = Path(path).suffix.lower()
+    if rule_id == "win_temp_files":
+        return bool(ext in {".tmp",".temp",".cache"} and (
+            re.match(r"^/[a-z]:/windows/temp/.+",norm)
+            or re.match(r"^/[a-z]:/users/[^/]+/appdata/local/temp/.+",norm)))
+    if rule_id == "browser_http_code_cache":
+        return bool(re.match(
+            r"^/[a-z]:/users/[^/]+/appdata/local/(?:google/chrome/user data|microsoft/edge/user data|mozilla/firefox/profiles)/.+/(?:cache/cache_data|code cache|gpucache|cache2/entries)/.+",norm))
+    if rule_id == "dev_package_http_cache":
+        return bool(re.match(
+            r"^/[a-z]:/users/[^/]+/appdata/local/(?:pip/cache|npm-cache/_cacache|nuget/v3-cache)/.+",norm))
+    if rule_id == "crash_dumps_and_old_logs":
+        return ext in {".dmp",".mdmp"} and bool(re.match(
+            r"^/[a-z]:/(?:windows/minidump|users/[^/]+/appdata/local/crashdumps)/.+",norm))
+    if rule_id == "thumbnail_and_shader_cache":
+        return bool(re.match(r"^/[a-z]:/users/[^/]+/appdata/local/(?:d3dscache|nvidia/dxcache|nvidia/glcache)/.+",norm))
+    return False
 
 
 def classify_file(
@@ -321,6 +373,7 @@ def classify_file(
     ext: str,
     custom_protected: List[Dict[str, Any]],
     backup_root_dir: Optional[Path] = None,
+    *, real: bool = False,
 ) -> Tuple[str, str, str, str, str]:
     """返回 (app_owner, app_category, safety_class, rule_id, protection_or_note)
     safety_class:
@@ -347,13 +400,13 @@ def classify_file(
                 break
 
     # 第一优先级：保护红线检查（永远优先于任何清理规则！）
-    prot_reason = check_protected_status(abs_path, rel_path, custom_protected, backup_root_dir)
+    prot_reason = check_protected_status(abs_path, rel_path, custom_protected, backup_root_dir, real=real)
     if prot_reason:
         return app_owner, app_category, "protected", "", prot_reason
 
     # 第二优先级：匹配可再生白名单清理规则（严格基于卷内相对路径 norm_rel，杜绝挂载父路径污染白名单匹配！）
     for rule in CLEANUP_RULES:
-        matched_glob = any(fnmatch.fnmatch(norm_rel, g) for g in rule.path_globs)
+        matched_glob = real_rule_matches(abs_path, rule.rule_id) if real else any(fnmatch.fnmatch(norm_rel, g) for g in rule.path_globs)
         if not matched_glob:
             continue
         if rule.allowed_exts and ext.lower() not in rule.allowed_exts:
@@ -400,7 +453,10 @@ def build_explainable_recommendations(
         rid = f.get("rule_id") or ""
         if rid in grouped and f.get("safety_class") == "whitelist_regenerable":
             # 再次实时校验是否刚被用户加入保护名单
-            if check_protected_status(f["abs_path"], f["rel_path"], custom_protected, backup_root_dir):
+            if check_protected_status(f["abs_path"], f["rel_path"], custom_protected, backup_root_dir,
+                                      real=not volume.get("is_virtual_test")):
+                continue
+            if not volume.get("is_virtual_test") and not real_rule_matches(f["abs_path"], rid):
                 continue
             grouped[rid].append(f)
 
@@ -487,6 +543,8 @@ def build_explainable_recommendations(
                 "category": rule.category,
                 "app_owner": rule.app_owner,
                 "whitelist_regenerable": rule.whitelist_regenerable,
+                "risk_level": "green",
+                "recoverable": True,
                 "reason": detailed_reason,
                 "impact": rule.impact_explanation,
                 "recommended_cadence": dynamic_cadence,
@@ -525,3 +583,38 @@ def _fmt_bytes(num: int) -> str:
             return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
         val /= 1024.0
     return f"{val:.1f} TB"
+
+
+def build_review_suggestions(files: List[Dict[str,Any]]) -> List[Dict[str,Any]]:
+    """Read-only categories for user inspection. These are not cleanup rules
+    and have no automatic execution or permission-granting route."""
+    groups = {
+        "system_update": ("系统更新残留","red","请使用 Windows 设置中的存储/临时文件功能；本应用不清理系统组件。"),
+        "recycle": ("回收站","red","回收站元数据和仍可恢复的文件保持原状，使用系统原生回收站人工决定。"),
+        "installer": ("安装包","yellow","安装包可能用于离线重装；仅供检查，绝不按后缀自动删除。"),
+        "download": ("下载历史文件","yellow","可能包含业务资料、个人资产或原始文件，必须人工检查。"),
+        "uninstall": ("疑似卸载残留","red","缺少可靠卸载记录时无法证明归属，不能当作安全残留自动清理。"),
+        "large_old": ("长期未使用的大文件","yellow","文件年龄/大小不足以判断是否有用，不进行自动清理。"),
+    }
+    found={key:[] for key in groups}
+    now=time.time()
+    for f in files:
+        norm=normalize_match_path(f["abs_path"])
+        ext=f.get("ext","").lower()
+        keys=[]
+        if "/softwaredistribution/download/" in norm:keys.append("system_update")
+        if "/$recycle.bin/" in norm:keys.append("recycle")
+        if ext in {".exe",".msi",".msix",".appx",".iso"}:keys.append("installer")
+        if "/downloads/" in norm:keys.append("download")
+        if "/uninstall/" in norm or "/uninstalled/" in norm:keys.append("uninstall")
+        if int(f.get("size_bytes",0))>=100*1024*1024 and now-float(f.get("mtime",now))>=90*86400:
+            keys.append("large_old")
+        for k in keys:found[k].append(f)
+    result=[]
+    for key,(title,risk,reason) in groups.items():
+        rows=found[key]
+        result.append({"category_id":key,"title":title,"risk_level":risk,"reason":reason,
+                       "automatic_cleanup_allowed":False,"eligible_count":len(rows),
+                       "observed_bytes":sum(int(f.get("size_bytes",0)) for f in rows),
+                       "sample_files":rows[:20]})
+    return result

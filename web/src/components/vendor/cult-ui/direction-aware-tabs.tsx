@@ -76,7 +76,7 @@ export function DirectionAwareTabs({
       <div
         role="tablist"
         className={cn(
-          'inline-flex flex-wrap items-center gap-1 self-start bg-[#e8edf3] p-1',
+          'inline-flex flex-wrap items-center gap-1 self-start bg-[var(--surface-subtle)] p-1',
           rounded,
           className
         )}
@@ -87,10 +87,19 @@ export function DirectionAwareTabs({
             role="tab"
             type="button"
             aria-selected={activeTab === tab.id}
+            tabIndex={activeTab===tab.id?0:-1}
+            onKeyDown={e=>{
+              if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return
+              e.preventDefault()
+              const index=tabs.findIndex(t=>t.id===tab.id)
+              const next=e.key==='Home'?0:e.key==='End'?tabs.length-1:(index+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length
+              handleTabClick(tabs[next].id)
+              ;(e.currentTarget.parentElement?.querySelectorAll('[role="tab"]')[next] as HTMLElement)?.focus()
+            }}
             onClick={() => handleTabClick(tab.id)}
             className={cn(
               'relative flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-[#0071e3] focus-visible:outline-none',
-              activeTab === tab.id ? 'text-[#1d1d1f]' : 'text-[#515864] hover:text-[#1d1d1f]',
+              activeTab === tab.id ? 'text-[var(--ink-primary)]' : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
               roundedInner
             )}
           >
@@ -98,7 +107,7 @@ export function DirectionAwareTabs({
               <motion.span
                 layoutId="cult-macos-segmented-thumb"
                 className={cn(
-                  'absolute inset-0 z-0 bg-white shadow-[0_1px_3px_rgba(15,28,46,0.10),0_0_0_1px_rgba(15,28,46,0.04)]',
+                  'absolute inset-0 z-0 bg-[var(--surface-solid)] shadow-[0_1px_3px_rgba(15,28,46,0.10),0_0_0_1px_rgba(15,28,46,0.04)]',
                   roundedInner
                 )}
                 transition={reduce ? { duration: 0 } : { type: 'spring', bounce: 0.12, duration: 0.3 }}
@@ -173,8 +182,8 @@ export function HaloProgress({
     <div className={cn('flex w-full flex-col gap-1.5', className)}>
       {(label != null || rightText != null) && (
         <div className="flex items-baseline justify-between gap-2 text-[12px]">
-          <span className="font-medium text-[#1d1d1f]">{label}</span>
-          <span className="tabular-nums text-[#6e7781]">{rightText}</span>
+          <span className="font-medium text-[var(--ink-primary)]">{label}</span>
+          <span className="tabular-nums text-[var(--ink-muted)]">{rightText}</span>
         </div>
       )}
       <div
@@ -182,7 +191,7 @@ export function HaloProgress({
         aria-valuemin={0}
         aria-valuemax={max}
         aria-valuenow={value === null ? undefined : Math.round(value)}
-        className="relative h-2 w-full overflow-hidden rounded-full bg-[#e5eaf0]"
+        className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--track)]"
       >
         {isIndeterminate ? (
           <motion.div

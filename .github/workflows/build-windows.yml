@@ -1,0 +1,70 @@
+name: Windows build and smoke test
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: ['feature/v1.1.0']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.25.0'
+      - name: Install locked runtime and build dependencies
+        run: |
+          python -m pip install -r requirements-windows.txt
+          python -m pip check
+      - name: Install frontend and build
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: Test core with temporary fixtures
+        run: python -m unittest discover -s tests -p "test*.py" -v
+      - name: Ensure NSIS compiler
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $compiler)) {
+            choco install nsis --version=3.13 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          }
+          if (-not (Test-Path $compiler)) { throw 'NSIS compiler not found' }
+          & $compiler /VERSION
+          (Split-Path $compiler) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Package Windows EXE, portable ZIP and installer
+        run: |
+          python packaging/build_windows_release.py
+          python packaging/build_installer.py
+      - name: Packaged local service, native window, installer and uninstall smoke tests
+        shell: pwsh
+        run: ./packaging/smoke_windows.ps1
+      - name: Verify checksums
+        shell: pwsh
+        run: |
+          Get-Content release/SHA256SUMS-v1.1.0.txt | ForEach-Object {
+            $hash, $name = $_ -split '  ', 2
+            if ((Get-FileHash (Join-Path 'release' $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
+              throw "Checksum failed for $name"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disktrace-windows-x64
+          path: |
+            release/DiskTrace-v1.1.0-Windows-x64-Portable.zip
+            release/DiskTrace-v1.1.0-Windows-x64-Setup.exe
+            release/SHA256SUMS-v1.1.0.txt
+          if-no-files-found: error
+          retention-days: 7

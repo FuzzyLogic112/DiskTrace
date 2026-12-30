@@ -21,7 +21,9 @@ class ScanTaskHandle:
         self.task_id = task_id
         self.volume_id = volume_id
         self.cancel_event = threading.Event()
-        self.status = "running"  # running | completed | cancelled | failed
+        self.status = "running"  # running | paused | completed | partial | cancelled | failed
+        self._resume_event = threading.Event()
+        self._resume_event.set()
         self.scanned_files = 0
         self.scanned_dirs = 0
         self.scanned_bytes = 0
@@ -34,8 +36,30 @@ class ScanTaskHandle:
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        self._resume_event.set()
+
+    def pause(self) -> bool:
+        if self.status != "running" or self.cancel_event.is_set():
+            return False
+        self.status = "paused"
+        self._resume_event.clear()
+        return True
+
+    def resume(self) -> bool:
+        if self.status != "paused" or self.cancel_event.is_set():
+            return False
+        self.status = "running"
+        self._resume_event.set()
+        return True
+
+    def wait_until_running(self) -> bool:
+        while not self.cancel_event.is_set():
+            if self._resume_event.wait(0.1):
+                return not self.cancel_event.is_set()
+        return False
 
     def to_dict(self) -> Dict[str, Any]:
+        elapsed = max((self.finished_at or time.time()) - self.started_at, 0.001)
         return {
             "task_id": self.task_id,
             "volume_id": self.volume_id,
@@ -48,6 +72,8 @@ class ScanTaskHandle:
             "snapshot_id": self.snapshot_id,
             "error": self.error,
             "elapsed_ms": int(((self.finished_at or time.time()) - self.started_at) * 1000),
+            "files_per_second": round(self.scanned_files / elapsed, 1),
+            "bytes_per_second": round(self.scanned_bytes / elapsed, 1),
         }
 
 
@@ -93,8 +119,10 @@ def scan_volume_readonly(
     volume_id = volume["volume_id"]
     snapshot_id = f"snap-{int(t0 * 1000)}-{uuid.uuid4().hex[:6]}"
 
-    if not volume.get("is_supported", True) or not root_path.exists():
+    if not volume.get("is_supported", True) or not root_path.exists() or is_reparse_or_symlink(root_path):
         raise FileNotFoundError(f"目标卷或目录不可访问或已离线：{root_path}")
+    if max_files_limit < 1:
+        raise ValueError("max_files_limit must be positive")
 
     custom_protected = db.list_protected_paths()
     files_collected: List[Dict[str, Any]] = []
@@ -120,7 +148,7 @@ def scan_volume_readonly(
 
     def walk_dir(current_dir: Path, rel_prefix: str) -> None:
         nonlocal total_dirs, scanned_bytes, status
-        if handle and handle.cancel_event.is_set():
+        if handle and not handle.wait_until_running():
             status = "cancelled"
             return
         if len(files_collected) >= max_files_limit:
@@ -131,9 +159,101 @@ def scan_volume_readonly(
         if handle:
             handle.current_path = str(current_dir)
 
+        if is_reparse_or_symlink(current_dir):
+            record_skip(str(current_dir), "重解析点或离线目录，已安全跳过")
+            return
+
         try:
-            with os.scandir(current_dir) as it:
-                entries = list(it)
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    if handle and not handle.wait_until_running():
+                        status = "cancelled"
+                        return
+                    if len(files_collected) >= max_files_limit:
+                        status = "partial"
+                        record_skip(str(current_dir), f"达到单次快照文件数安全上限 ({max_files_limit})")
+                        return
+
+                    epath = Path(entry.path)
+                    rel_path = f"{rel_prefix}/{entry.name}".lstrip("/") if rel_prefix else entry.name
+
+                    # 严禁跟随符号链接、目录联接点 (Junction) 或重解析点越界
+                    if is_reparse_or_symlink(epath):
+                        record_skip(str(epath), "符号链接或目录联接点 (Reparse Point)，防越界不跟随")
+                        continue
+
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except PermissionError:
+                        record_skip(str(epath), "无权限读取文件属性，已跳过")
+                        continue
+                    except OSError as exc:
+                        record_skip(str(epath), f"属性读取异常 ({exc.strerror or exc})")
+                        continue
+
+                    if entry.is_dir(follow_symlinks=False):
+                        total_dirs += 1
+                        if handle:
+                            handle.scanned_dirs = total_dirs
+                        pending_dirs.append((epath, rel_path))
+                    elif entry.is_file(follow_symlinks=False):
+                        fsize = int(st.st_size)
+                        mtime = float(st.st_mtime)
+                        atime = float(getattr(st, "st_atime", mtime))
+                        ino, nlink = get_file_hardlink_info(epath, st)
+                        ext = epath.suffix.lower()
+                        top_dir = rel_path.split("/", 1)[0] if "/" in rel_path else "(根目录文件)"
+
+                        app_owner, app_cat, safety_class, rule_id, _ = classify_file(
+                            str(epath), rel_path, ext, custom_protected, backup_root_dir,
+                            real=not volume.get("is_virtual_test", False),
+                        )
+
+                        files_collected.append(
+                            {
+                                "rel_path": rel_path,
+                                "abs_path": str(epath),
+                                "top_dir": top_dir,
+                                "ext": ext,
+                                "size_bytes": fsize,
+                                "mtime": mtime,
+                                "atime": atime,
+                                "inode": ino,
+                                "nlink": nlink,
+                                "app_owner": app_owner,
+                                "app_category": app_cat,
+                                "safety_class": safety_class,
+                                "rule_id": rule_id,
+                                "quick_hash": "",
+                                "sha256": "",
+                            }
+                        )
+
+                        scanned_bytes += fsize
+                        dir_bytes[top_dir] = dir_bytes.get(top_dir, 0) + fsize
+                        dir_counts[top_dir] = dir_counts.get(top_dir, 0) + 1
+
+                        a_rec = app_bytes.setdefault(
+                            app_owner,
+                            {
+                                "app_owner": app_owner,
+                                "category": app_cat,
+                                "is_unknown": app_owner.startswith("归属不明"),
+                                "bytes": 0,
+                                "file_count": 0,
+                            },
+                        )
+                        a_rec["bytes"] += fsize
+                        a_rec["file_count"] += 1
+
+                        t_group = FILE_EXT_TYPE_GROUPS.get(ext, "其他/数据文件")
+                        t_rec = type_bytes.setdefault(t_group, {"type_group": t_group, "bytes": 0, "file_count": 0})
+                        t_rec["bytes"] += fsize
+                        t_rec["file_count"] += 1
+
+                        if handle:
+                            handle.scanned_files = len(files_collected)
+                            handle.scanned_bytes = scanned_bytes
         except PermissionError:
             record_skip(str(current_dir), "无访问权限 (PermissionDenied)，已安全跳过")
             return
@@ -141,94 +261,10 @@ def scan_volume_readonly(
             record_skip(str(current_dir), f"系统读取受限 ({exc.strerror or exc})，已跳过")
             return
 
-        for entry in entries:
-            if handle and handle.cancel_event.is_set():
-                status = "cancelled"
-                return
-
-            epath = Path(entry.path)
-            rel_path = f"{rel_prefix}/{entry.name}".lstrip("/") if rel_prefix else entry.name
-
-            # 严禁跟随符号链接、目录联接点 (Junction) 或重解析点越界
-            if is_reparse_or_symlink(epath):
-                record_skip(str(epath), "符号链接或目录联接点 (Reparse Point)，防越界不跟随")
-                continue
-
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except PermissionError:
-                record_skip(str(epath), "无权限读取文件属性，已跳过")
-                continue
-            except OSError as exc:
-                record_skip(str(epath), f"属性读取异常 ({exc.strerror or exc})")
-                continue
-
-            if entry.is_dir(follow_symlinks=False):
-                total_dirs += 1
-                if handle:
-                    handle.scanned_dirs = total_dirs
-                walk_dir(epath, rel_path)
-                if status in ("cancelled", "partial"):
-                    return
-            elif entry.is_file(follow_symlinks=False):
-                fsize = int(st.st_size)
-                mtime = float(st.st_mtime)
-                atime = float(getattr(st, "st_atime", mtime))
-                ino, nlink = get_file_hardlink_info(epath, st)
-                ext = epath.suffix.lower()
-                top_dir = rel_path.split("/", 1)[0] if "/" in rel_path else "(根目录文件)"
-
-                app_owner, app_cat, safety_class, rule_id, _ = classify_file(
-                    str(epath), rel_path, ext, custom_protected, backup_root_dir
-                )
-
-                files_collected.append(
-                    {
-                        "rel_path": rel_path,
-                        "abs_path": str(epath),
-                        "top_dir": top_dir,
-                        "ext": ext,
-                        "size_bytes": fsize,
-                        "mtime": mtime,
-                        "atime": atime,
-                        "inode": ino,
-                        "nlink": nlink,
-                        "app_owner": app_owner,
-                        "app_category": app_cat,
-                        "safety_class": safety_class,
-                        "rule_id": rule_id,
-                        "quick_hash": "",
-                        "sha256": "",
-                    }
-                )
-
-                scanned_bytes += fsize
-                dir_bytes[top_dir] = dir_bytes.get(top_dir, 0) + fsize
-                dir_counts[top_dir] = dir_counts.get(top_dir, 0) + 1
-
-                a_rec = app_bytes.setdefault(
-                    app_owner,
-                    {
-                        "app_owner": app_owner,
-                        "category": app_cat,
-                        "is_unknown": app_owner.startswith("归属不明"),
-                        "bytes": 0,
-                        "file_count": 0,
-                    },
-                )
-                a_rec["bytes"] += fsize
-                a_rec["file_count"] += 1
-
-                t_group = FILE_EXT_TYPE_GROUPS.get(ext, "其他/数据文件")
-                t_rec = type_bytes.setdefault(t_group, {"type_group": t_group, "bytes": 0, "file_count": 0})
-                t_rec["bytes"] += fsize
-                t_rec["file_count"] += 1
-
-                if handle:
-                    handle.scanned_files = len(files_collected)
-                    handle.scanned_bytes = scanned_bytes
-
-    walk_dir(root_path, "")
+    pending_dirs: List[Tuple[Path, str]] = [(root_path, "")]
+    while pending_dirs and status == "completed":
+        current_dir, prefix = pending_dirs.pop()
+        walk_dir(current_dir, prefix)
 
     duration_ms = int((time.time() - t0) * 1000)
     dir_rank = [
@@ -438,7 +474,10 @@ def find_exact_duplicates(
                 ino, nlink = get_file_hardlink_info(p, st)
                 item["inode"] = ino
                 item["nlink"] = nlink
-                qh = item.get("quick_hash") or compute_quick_fingerprint(p, fsize)
+                item["device"] = int(st.st_dev)
+                item["scan_stamp"] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                # A cached fingerprint belongs to a historical snapshot, not the live file.
+                qh = compute_quick_fingerprint(p, fsize)
                 item["quick_hash"] = qh
                 by_qhash.setdefault(qh, []).append(item)
             except OSError:
@@ -452,7 +491,12 @@ def find_exact_duplicates(
             for item in qitems:
                 p = Path(item["abs_path"])
                 try:
+                    if is_reparse_or_symlink(p):
+                        continue
                     full_sha = compute_full_sha256(p, cancel_event=cancel_event)
+                    st = p.lstat()
+                    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != item["scan_stamp"]:
+                        continue
                     item["sha256"] = full_sha
                     hash_updates.append((qh, full_sha, int(item["id"])))
                     by_sha.setdefault(full_sha, []).append(item)
@@ -470,7 +514,8 @@ def find_exact_duplicates(
 
                 for idx, m in enumerate(sitems):
                     ino = int(m.get("inode") or 0)
-                    hl_key = (m["volume_id"], ino) if ino != 0 else (m["volume_id"], -idx - 1)
+                    # A custom folder and a disk-root scan can point to the same underlying file.
+                    hl_key = (str(m.get("device", m["volume_id"])), ino) if ino != 0 else (m["volume_id"], -idx - 1)
                     is_hl_peer = hl_key in hardlink_keys_seen
                     if is_hl_peer:
                         hardlink_clusters_detected += 1

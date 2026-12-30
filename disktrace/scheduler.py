@@ -1,20 +1,19 @@
-"""日 / 周 / 月独立定时清理与定时备份调度器：
-- 支持每卷独立配置执行时间、范围、最小可回收阈值、闲置秒数、电池供电暂停及游戏运行暂停条件；
-- 支持预览下次运行时间、关机/重启错过计划处理 (补跑 / 顺延下次 / 仅提醒)、暂停、恢复与取消；
-- 禁止静默新增清理授权（定时清理运行时若发现卷未授权或规则未授权，立即拒绝执行并记录告警）；
-- 遵守验收红线：绝不在本机 Windows 系统任务计划程序注册真实后台常驻计划，仅提供可导出的隔离 schtasks XML 预览与进程内可控调度引擎。"""
+"""DiskTrace 离线调度。保存日程不注册系统任务；原生授权入口在 native_schedule。"""
 
 from __future__ import annotations
 
 import calendar
 import datetime as dt
+import os
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .archiver import SafetyAbortError, create_verified_backup, execute_safe_cleanup
-from .rules import build_explainable_recommendations, is_excluded
+from .rules import CLEANUP_RULES, RULE_MAP, classify_file, build_explainable_recommendations, is_excluded
+from .safety import ensure_scope, file_state, pin_directory, safe_path
 from .scanner import scan_volume_readonly
 from .sysinfo import get_system_runtime_conditions, is_reparse_or_symlink
 
@@ -28,17 +27,18 @@ def compute_next_run_timestamp(
 ) -> float:
     """精确计算下一次日 / 周 / 月计划触发时间戳（本地时区）"""
     now_dt = dt.datetime.fromtimestamp(base_ts if base_ts is not None else time.time())
-    try:
-        hh, mm = [int(x) for x in time_hhmm.strip().split(":", 1)]
-        hh = max(0, min(23, hh))
-        mm = max(0, min(59, mm))
-    except Exception:
-        hh, mm = 3, 0
-
-    if cadence == "daily":
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time_hhmm):
+        raise ValueError("计划时间应为 00:00–23:59 的 HH:mm 格式。")
+    hh, mm = map(int, time_hhmm.split(":"))
+    custom = re.fullmatch(r"every-([1-9]\d{0,2})-days", cadence)
+    if custom and int(custom[1]) > 365:
+        raise ValueError("自定义间隔为 1–365 天。")
+    if not 0 <= weekday <= 6 or not 1 <= monthday <= 31:
+        raise ValueError("无效的星期或月日期。")
+    if cadence == "daily" or custom:
         cand = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if cand <= now_dt:
-            cand += dt.timedelta(days=1)
+        if custom or cand <= now_dt:
+            cand += dt.timedelta(days=int(custom[1]) if custom else 1)
         return cand.timestamp()
 
     if cadence == "weekly":
@@ -50,7 +50,7 @@ def compute_next_run_timestamp(
         return cand.timestamp()
 
     if cadence == "monthly":
-        target_md = max(1, min(28, int(monthday)))
+        target_md = int(monthday)
         year, month = now_dt.year, now_dt.month
         max_day = calendar.monthrange(year, month)[1]
         cand = now_dt.replace(day=min(target_md, max_day), hour=hh, minute=mm, second=0, microsecond=0)
@@ -68,27 +68,11 @@ def compute_next_run_timestamp(
 
 
 def build_task_scheduler_xml_preview(sched: Dict[str, Any], exe_hint: str = "DiskTrace.exe") -> str:
-    """生成只读预览用的 Windows 任务计划程序 (Task Scheduler) 标准 XML 定义说明，绝不自动写入宿主机系统配置"""
-    cadence_comment = {"daily": "每日计划", "weekly": "每周计划", "monthly": "每月计划"}.get(sched["cadence"], "定时计划")
-    return f"""<?xml version="1.0" encoding="UTF-16"?>
-<!-- 盘迹 DiskTrace 计划预览 ({cadence_comment}) · 仅离线导出预览，默认不修改本机系统任务计划 -->
-<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>盘迹 DiskTrace {sched['task_kind']} ({sched['schedule_id']}) - 卷 {sched['volume_id']}</Description>
-  </RegistrationInfo>
-  <Settings>
-    <DisallowStartIfOnBatteries>{'true' if sched.get('pause_on_battery', True) else 'false'}</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>{'true' if sched.get('pause_on_battery', True) else 'false'}</StopIfGoingOnBatteries>
-    <StartWhenAvailable>{'true' if sched.get('missed_policy') == 'run_on_next_check' else 'false'}</StartWhenAvailable>
-    <RunOnlyIfIdle>{'true' if int(sched.get('require_idle_sec', 0)) > 0 else 'false'}</RunOnlyIfIdle>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe_hint}</Command>
-      <Arguments>--run-schedule {sched['schedule_id']}</Arguments>
-    </Exec>
-  </Actions>
-</Task>"""
+    """仅生成可读预览，不注册任务，也不返回带执行授权的文档。"""
+    from .native_schedule import build_xml
+    return build_xml(exe_hint, ["--run-schedule", sched["schedule_id"]], "DiskTrace preview",
+                     None, start_ts=sched["next_run_at"])
+
 
 
 def create_or_update_schedule(
@@ -114,6 +98,18 @@ def create_or_update_schedule(
 ) -> Dict[str, Any]:
     """创建或修改日/周/月自动清理或定时备份计划。
     安全铁律：配置清理计划绝不会静默开通卷或规则的清理授权！如果用户关联了未授权规则，保存前直接拦截或提示需先预览授权。"""
+    if task_kind not in {"cleanup", "backup"} or missed_policy not in {"run_on_next_check", "skip_to_next", "notify_only"}:
+        raise ValueError("未知计划类型或错过策略。")
+    if backup_format not in {"zip", "7z"} or min_reclaim_bytes < 0 or require_idle_sec < 0:
+        raise ValueError("无效的计划格式、容量或空闲时间。")
+    if schedule_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", schedule_id):
+        raise ValueError("计划 ID 非法。")
+    if schedule_id and (db.get_setting("native_schedules_v1", {}) or {}).get(schedule_id):
+        raise SafetyAbortError("NATIVE_REVOKE_FIRST", "修改前请先撤销此计划的 Windows 后台授权。")
+    if task_kind == "cleanup" and (not rule_ids or set(rule_ids) - {r.rule_id for r in CLEANUP_RULES if r.whitelist_regenerable}):
+        raise SafetyAbortError("SCHEDULE_RULE_UNAUTHORIZED", "必须明确选取可再生白名单规则。")
+    if task_kind == "backup" and not source_paths:
+        raise SafetyAbortError("SCHEDULE_SOURCES_REQUIRED", "定时备份必须显式选择源目录或文件，不会默认读取整盘。")
     if task_kind == "cleanup":
         reg_vol = db.get_registered_volume(volume_id)
         if not reg_vol or not bool(reg_vol.get("write_authorized")):
@@ -167,6 +163,62 @@ def create_or_update_schedule(
     return db.get_schedule(sid)
 
 
+def _scoped_candidates(db, vol, grant, target, now):
+    """Real unattended jobs inspect only explicitly granted directories, not the whole disk."""
+    root = safe_path(vol["mount_point"])
+    protected = db.list_protected_paths()
+    batches, accepted, count, nbytes = [], set(), 0, 0
+    for rid, scope_paths in grant["rule_scopes"].items():
+        if not scope_paths or rid not in RULE_MAP or not RULE_MAP[rid].whitelist_regenerable:
+            raise SafetyAbortError("SCHEDULE_RULE_UNAUTHORIZED", "未选取已授权白名单。")
+        ensure_scope(db, vol, scope_paths)
+        ensure_scope(db, vol, scope_paths, rid)
+        pol = db.get_rule_policy(vol["volume_id"], rid, RULE_MAP[rid].default_min_age_days)
+        pending, seen_dirs = [], set()
+
+        def walk_failed(exc):
+            raise SafetyAbortError("SCOPE_UNREADABLE", "无法完整读取计划目录，保留原文件。") from exc
+
+        for scope in scope_paths:
+            start = safe_path(scope, root)
+            if not start.is_dir():
+                raise SafetyAbortError("UNSAFE_SCOPE", "计划范围必须是目录。")
+            with pin_directory(start, real=True):
+                for dp, dirs, names in os.walk(start, onerror=walk_failed, followlinks=False):
+                    parent = safe_path(dp, start)
+                    if parent in seen_dirs or parent.is_relative_to(target):
+                        dirs.clear()
+                        continue
+                    seen_dirs.add(parent)
+                    dirs[:] = [d for d in dirs if not is_reparse_or_symlink(parent / d)
+                                and not is_excluded(str(parent / d), pol["excluded_paths"])]
+                    with pin_directory(parent, real=True):
+                        for item in names:
+                            count += 1
+                            if count > 250000:
+                                raise SafetyAbortError("SCOPE_TOO_LARGE", "计划范围超过单次扫描上限，请缩小范围。")
+                            path = parent / item
+                            if path in accepted or is_reparse_or_symlink(path) or is_excluded(str(path), pol["excluded_paths"]):
+                                continue
+                            rel = path.relative_to(root).as_posix()
+                            _, _, kind, matched, _ = classify_file(str(path), rel, path.suffix, protected, target, real=True)
+                            if kind != "whitelist_regenerable" or matched != rid:
+                                continue
+                            st = path.lstat()
+                            if (st.st_nlink != 1 or not st.st_ino or
+                                st.st_size < pol["min_size_bytes"] or
+                                now - st.st_mtime < pol["min_age_days"] * 86400):
+                                continue
+                            if len(accepted) >= 10000 or nbytes + st.st_size > 20 * 1024**3:
+                                raise SafetyAbortError("ABNORMAL_VOLUME_ABORT", "跨规则总清理量超出安全阈值，请手动检查。")
+                            stamp = file_state(path, root, destructive=True)
+                            accepted.add(path)
+                            nbytes += stamp["size_bytes"]
+                            pending.append({"abs_path": str(path), "rel_path": rel, **stamp})
+        batches.append(({"rule_id": rid}, pending))
+    return batches
+
+
 def evaluate_and_run_due_schedules(
     db: Any,
     all_volumes: List[Dict[str, Any]],
@@ -176,6 +228,10 @@ def evaluate_and_run_due_schedules(
     allow_real_volume_write: bool = False,
     bundled_dir: Optional[Path] = None,
     missed_grace_seconds: int = 3600,
+    only_schedule_id: Optional[str] = None,
+    native_grant: Optional[Dict[str, Any]] = None,
+    before_execute: Optional[Any] = None,
+    before_mutation: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """检查并推进所有到期计划，完整覆盖：
     - 暂停态 / 停用态拦截；
@@ -184,12 +240,16 @@ def evaluate_and_run_due_schedules(
     - 最小可回收空间阈值判断（低于阈值则免打扰跳过并推进到下个周期）；
     - 执行前再次验证卷与规则授权（绝不因曾建过计划就绕过中途被用户撤销的授权）。"""
     now = now_ts if now_ts is not None else time.time()
-    conds = get_system_runtime_conditions(overrides=condition_overrides)
+    conds = (dict(condition_overrides) if condition_overrides is not None and
+             {"on_battery", "game_running", "idle_seconds"}.issubset(condition_overrides)
+             else get_system_runtime_conditions(overrides=condition_overrides))
     vol_map = {v["volume_id"]: v for v in all_volumes}
     reports: List[Dict[str, Any]] = []
 
     for sched in db.list_schedules():
         sid = sched["schedule_id"]
+        if only_schedule_id is not None and sid != only_schedule_id:
+            continue
         if not sched["enabled"]:
             continue
         if sched["paused"]:
@@ -256,18 +316,43 @@ def evaluate_and_run_due_schedules(
 
         # 3. 执行到期任务
         try:
+            real = not vol.get("is_virtual_test")
+            if real and not (native_grant and only_schedule_id == sid and native_grant.get("schedule_id") == sid):
+                raise SafetyAbortError("NATIVE_CONSENT_REQUIRED", "真实卷定时任务需要该计划的独立后台授权。")
             if sched["task_kind"] == "cleanup":
-                # 先执行最新只读快照确保基于当前真实磁盘状态判断阈值与保护项
-                snap = scan_volume_readonly(vol, db, backup_root_dir=backup_target_dir, note=f"定时计划 {sid} 前置扫描")
-                snap_files = db.get_snapshot_files(snap["snapshot_id"], limit=100000)
-                recs = build_explainable_recommendations(
-                    vol, snap, None, snap_files, db, db.list_protected_paths(), backup_target_dir, now_override=now
-                )
-                target_rids = set(sched["rule_ids"])
-                matched_recs = [r for r in recs if r["rule_id"] in target_rids]
-                total_reclaim = sum(int(r["reclaim_bytes"]) for r in matched_recs)
+                reg = db.get_registered_volume(vol["volume_id"])
+                if not reg or not reg.get("write_authorized"):
+                    raise SafetyAbortError("SCHEDULE_VOLUME_UNAUTHORIZED", "卷清理授权已撤销。")
+                for rid in sched["rule_ids"]:
+                    p = db.get_rule_policy(vol["volume_id"], rid)
+                    if not (p.get("previewed") and p.get("authorized") and p.get("enabled")):
+                        raise SafetyAbortError("SCHEDULE_RULE_UNAUTHORIZED", "规则授权已撤销或暂停。")
 
-                if total_reclaim < int(sched["min_reclaim_bytes"]):
+            if sched["task_kind"] == "cleanup":
+                if real:
+                    candidates = _scoped_candidates(db, vol, native_grant, backup_target_dir, now)
+                else:
+                    # 先执行最新只读快照确保基于当前真实磁盘状态判断阈值与保护项
+                    snap = scan_volume_readonly(vol, db, backup_root_dir=backup_target_dir, note=f"定时计划 {sid} 前置扫描")
+                    snap_files = db.get_snapshot_files(snap["snapshot_id"], limit=100000)
+                    recs = build_explainable_recommendations(
+                        vol, snap, None, snap_files, db, db.list_protected_paths(), backup_target_dir, now_override=now
+                    )
+                    target_rids = set(sched["rule_ids"])
+                    matched_recs = [r for r in recs if r["rule_id"] in target_rids]
+                    def eligible(rule):
+                        pol = rule["policy"]
+                        return [f for f in snap_files
+                                if f.get("rule_id") == rule["rule_id"]
+                                and not is_excluded(f["abs_path"], pol["excluded_paths"])
+                                and f.get("safety_class") == "whitelist_regenerable"
+                                and int(f.get("nlink", 1)) == 1
+                                and (now - float(f["mtime"])) / 86400.0 >= int(pol["min_age_days"])
+                                and int(f["size_bytes"]) >= int(pol["min_size_bytes"])]
+                    candidates = [(r, eligible(r)) for r in matched_recs]
+                total_reclaim = sum(int(f["size_bytes"]) for _, files in candidates for f in files)
+
+                if not total_reclaim or total_reclaim < int(sched["min_reclaim_bytes"]):
                     new_next = compute_next_run_timestamp(
                         sched["cadence"], sched["time_hhmm"], sched["weekday"], sched["monthday"], base_ts=now
                     )
@@ -283,22 +368,13 @@ def evaluate_and_run_due_schedules(
 
                 total_deleted = 0
                 total_net = 0
-                for r in matched_recs:
-                    if not r["sample_files"] and r["eligible_count"] == 0:
-                        continue
-                    # 获取该规则下全部合格文件
-                    pol = r["policy"]
-                    eligible_all = [
-                        f
-                        for f in snap_files
-                        if f.get("rule_id") == r["rule_id"]
-                        and not is_excluded(f["abs_path"], pol["excluded_paths"])
-                        and f.get("safety_class") == "whitelist_regenerable"
-                        and (now - float(f["mtime"])) / 86400.0 >= int(pol["min_age_days"])
-                        and int(f["size_bytes"]) >= int(pol["min_size_bytes"])
-                    ]
+                if before_execute and total_reclaim:
+                    before_execute()
+                for r, eligible_all in candidates:
                     if not eligible_all:
                         continue
+                    if before_mutation:
+                        before_mutation()
                     res = execute_safe_cleanup(
                         db=db,
                         source_volume=vol,
@@ -307,7 +383,8 @@ def evaluate_and_run_due_schedules(
                         backup_target_dir=backup_target_dir,
                         mode="whitelist_rule",
                         rule_id=r["rule_id"],
-                        allow_real_volume_write=allow_real_volume_write,
+                        allow_real_volume_write=bool(real and native_grant and allow_real_volume_write),
+                        pre_delete_hook=before_mutation,
                         archive_format=sched.get("backup_format", "zip"),
                         bundled_dir=bundled_dir,
                     )
@@ -329,19 +406,27 @@ def evaluate_and_run_due_schedules(
                 # 独立日/周/月定时备份
                 files_to_bkp: List[Dict[str, Any]] = []
                 vol_root = Path(vol["mount_point"]).resolve()
-                search_roots = [Path(p) for p in sched["source_paths"]] if sched["source_paths"] else [vol_root]
+                if not sched["source_paths"]:
+                    raise SafetyAbortError("SCHEDULE_SOURCES_REQUIRED", "请重新选择备份来源，不会默认读取整盘。")
+                search_roots = [Path(p) for p in sched["source_paths"]]
                 backup_root = backup_target_dir.resolve()
                 def allowed(path: Path) -> bool:
-                    if is_reparse_or_symlink(path):
+                    if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(vol_root):
+                        return False
+                    if any(is_reparse_or_symlink(p) for p in (path, *path.parents) if p.is_relative_to(vol_root)):
                         return False
                     resolved = path.resolve()
                     return resolved.is_relative_to(vol_root) and not resolved.is_relative_to(backup_root)
 
                 seen = set()
+                def walk_error(error):
+                    raise SafetyAbortError("BACKUP_SOURCE_UNREADABLE", f"备份源无法完整读取：{error}")
                 def include(path: Path) -> None:
                     if allowed(path) and path.is_file():
                         resolved = path.resolve()
                         if resolved not in seen:
+                            if len(files_to_bkp) >= 50000:
+                                raise SafetyAbortError("BACKUP_SCOPE_TOO_LARGE", "单次计划备份超过 50,000 个文件，请缩小范围。")
                             seen.add(resolved)
                             files_to_bkp.append({"abs_path": str(resolved), "rel_path": resolved.relative_to(vol_root).as_posix()})
 
@@ -351,11 +436,15 @@ def evaluate_and_run_due_schedules(
                     if sr.is_file():
                         include(sr)
                     else:
-                        for dp, dnames, fnames in __import__("os").walk(sr, followlinks=False):
+                        for dp, dnames, fnames in __import__("os").walk(sr, followlinks=False, onerror=walk_error):
                             dnames[:] = [d for d in dnames if allowed(Path(dp) / d)]
                             for fn in fnames:
                                 include(Path(dp) / fn)
 
+                if before_execute:
+                    before_execute()
+                if before_mutation:
+                    before_mutation()
                 b_res = create_verified_backup(
                     db=db,
                     source_volume=vol,
@@ -366,6 +455,7 @@ def evaluate_and_run_due_schedules(
                     archive_format=sched.get("backup_format", "zip"),
                     bundled_dir=bundled_dir,
                     note=f"独立定时备份计划 ({sid})",
+                    allow_real_volume_write=bool(real and native_grant and allow_real_volume_write),
                 )
                 new_next = compute_next_run_timestamp(
                     sched["cadence"], sched["time_hhmm"], sched["weekday"], sched["monthday"], base_ts=now

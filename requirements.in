@@ -1,0 +1,14 @@
+# Runtime + test/build dependencies; generate per-platform locks with uv pip compile.
+fastapi==0.141.1
+uvicorn==0.52.1
+pydantic==2.13.4
+httpx==0.28.1
+Pillow==13.0.0
+psutil==7.2.2
+pywebview==6.2.1; sys_platform == 'win32'
+pyinstaller==6.22.3; sys_platform == 'win32'
+# Desktop packaging dependency: webview can load WebView2 through pythonnet.
+pythonnet==3.0.5; sys_platform == 'win32'
+
+# In-process AES ZIP; no password on command line.
+pyzipper==0.3.6
