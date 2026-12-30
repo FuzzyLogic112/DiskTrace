@@ -10,3 +10,6 @@
 - 所有数据均为隔离临时虚构数据。Windows 真实计划未注册、真实盘未清理。
 
 最终结果以及 CI 链接需等实际运行完成后补充。
+
+### CI 首轮依赖策略
+GitHub run 52683288812 在 Windows/Linux 安装 esbuild 时由于 pnpm 11 的严格生命周期脚本策略退出。经核对锁中各平台的预构建二进制，显式拒绝仅 esbuild@0.25.12 的安装脚本（不放宽其余未核验脚本）。全新临时 checkout 的 frozen lock install 与 TypeScript/Vite build 均通过；等待云端重跑。

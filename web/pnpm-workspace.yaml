@@ -1,0 +1,4 @@
+# esbuild uses the platform-specific locked @esbuild binary; no vendor install
+# script is required for this application. Keep all other unreviewed scripts blocked.
+allowBuilds:
+  esbuild@0.25.12: false
