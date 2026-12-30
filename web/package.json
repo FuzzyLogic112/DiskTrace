@@ -1,9 +1,9 @@
 {
   "name": "disktrace-desktop-ui",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "type": "module",
-  "description": "盘迹 DiskTrace V1.0 本地离线桌面界面（基于授权现成开源组件拼装，零外链 CDN）",
+  "description": "盘迹 DiskTrace V1.1 本地离线桌面界面（基于授权现成开源组件拼装，零外链 CDN）",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",

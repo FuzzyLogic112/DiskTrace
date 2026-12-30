@@ -1,0 +1,39 @@
+name: Publish verified Windows pre-release
+on:
+  push:
+    tags: ['v1.1.0']
+permissions:
+  contents: read
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  build:
+    uses: ./.github/workflows/build-windows.yml
+    permissions:
+      contents: read
+  release:
+    needs: [checks, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: disktrace-windows-x64
+          path: artifacts
+      - name: Check version and release artifact integrity
+        run: |
+          python -c 'from disktrace import __version__; import os; assert os.environ["GITHUB_REF_NAME"] == "v" + __version__'
+          (cd artifacts && sha256sum -c SHA256SUMS-v1.1.0.txt && python -m zipfile -t DiskTrace-v1.1.0-Windows-x64-Portable.zip)
+      - name: Publish only after build and smoke tests pass (pre-release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --prerelease --title "DiskTrace v1.1.0 (Windows preview)" \
+            --notes "云端 Windows 验证通过后的预发布；真实物理磁盘、热插拔、实机安全及系统计划仍待 Codex 本地独立验收。下载后核对 SHA256SUMS。" \
+            artifacts/DiskTrace-v1.1.0-Windows-x64-Portable.zip \
+            artifacts/DiskTrace-v1.1.0-Windows-x64-Setup.exe \
+            artifacts/SHA256SUMS-v1.1.0.txt

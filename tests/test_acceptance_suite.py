@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 import os
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import threading
 import time
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -50,15 +52,29 @@ from disktrace.scanner import (
 )
 from disktrace.server import DiskTraceEngine
 from disktrace.sysinfo import find_7zip_binary
+from disktrace import sysinfo
 
 
 class DiskTraceAcceptanceSuite(unittest.TestCase):
     def setUp(self) -> None:
+        # Never enumerate Windows runner/host physical volumes during isolated tests.
+        # Native Windows APIs are exercised separately against newly created test paths.
+        if os.name == "nt":
+            stack = ExitStack()
+            self.addCleanup(stack.close)
+            stack.enter_context(patch.object(sysinfo, "_query_windows_physical_disks", return_value=({}, {})))
+            stack.enter_context(patch.object(sysinfo.ctypes.windll.kernel32, "GetLogicalDrives", return_value=0))
         self._tmp = tempfile.TemporaryDirectory(prefix="disktrace_isolated_test_")
         self.test_root = Path(self._tmp.name).resolve()
         self.engine = DiskTraceEngine(app_root=PROJECT_ROOT, state_dir=self.test_root / "state")
         self.db = self.engine.db
         self.sandbox_info = provision_isolated_sandbox(self.engine.sandbox_dir, self.db, reset=True)
+        # Windows provisioner creates a junction; on POSIX create an equivalent
+        # outside-of-volume symlink rather than silently skipping the same assertion.
+        if os.name != "nt":
+            link = Path(self.sandbox_info["vol_sys_dir"]) / "AppData" / "Local" / "Temp" / "junction_to_outside"
+            if not os.path.lexists(link):
+                link.symlink_to(self.engine.sandbox_dir / "outside_protected_zone", target_is_directory=True)
 
     def tearDown(self) -> None:
         # 安全卸载测试联接点后再移除临时目录
@@ -126,7 +142,7 @@ class DiskTraceAcceptanceSuite(unittest.TestCase):
         member_paths = [m["rel_path"] for m in grp["members"]]
         self.assertFalse(any("Workspace" in mp for mp in member_paths))
         # S: 上有原件 + 硬链接镜像（共 1 份物理块），T: 上有 1 份跨盘副本 -> 合计 3 个路径成员，但物理独立副本只有 2 份！
-        if os.name == "nt" and len(grp["members"]) == 3:
+        if len(grp["members"]) == 3:
             self.assertEqual(grp["distinct_physical_copies"], 2)
             self.assertEqual(grp["reclaimable_bytes"], grp["size_bytes"] * 1)
             self.assertEqual(res["hardlink_siblings_detected"], 1)
@@ -134,19 +150,23 @@ class DiskTraceAcceptanceSuite(unittest.TestCase):
     def test_03_authorization_gates_protection_redlines_and_real_disk_guard(self) -> None:
         """测试三级安全锁：真实盘拒绝写操作、未授权卷拒绝、未预览禁止授权、保护名单与大文件无确认禁止删除"""
         all_vols = self.engine.list_all_volumes()
-        real_vols = [v for v in all_vols if not v["is_virtual_test"]]
-        if real_vols:
-            with self.assertRaises(SafetyAbortError) as ctx_real:
-                execute_safe_cleanup(
-                    self.db,
-                    real_vols[0],
-                    all_vols,
-                    [{"abs_path": str(Path(real_vols[0]["mount_point"]) / "dummy.tmp"), "rel_path": "dummy.tmp"}],
-                    self.engine.get_backup_target_dir(),
-                    mode="manual_confirmed_items",
-                    explicit_user_confirm=True,
-                )
-            self.assertEqual(ctx_real.exception.code, "ISOLATION_GUARD_BLOCKED")
+        # Exercise the non-virtual guard on a fabricated source in this test's
+        # own TemporaryDirectory even when no real volumes are enumerated.
+        ordinary = dict(self._get_vol("vvol-isolated-sys-01"), is_virtual_test=False)
+        guard_file = Path(ordinary["mount_point"]) / "dummy.tmp"
+        guard_file.write_bytes(b"TEST_GUARD")
+        with self.assertRaises(SafetyAbortError) as ctx_real:
+            execute_safe_cleanup(
+                self.db,
+                ordinary,
+                all_vols,
+                [{"abs_path": str(guard_file), "rel_path": "dummy.tmp"}],
+                self.engine.get_backup_target_dir(),
+                mode="manual_confirmed_items",
+                explicit_user_confirm=True,
+            )
+        self.assertEqual(ctx_real.exception.code, "ISOLATION_GUARD_BLOCKED")
+        self.assertEqual(guard_file.read_bytes(), b"TEST_GUARD")
 
         vol_sys = self._get_vol("vvol-isolated-sys-01")
         snap = scan_volume_readonly(vol_sys, self.db, backup_root_dir=self.engine.get_backup_target_dir())
@@ -492,20 +512,23 @@ class DiskTraceAcceptanceSuite(unittest.TestCase):
         # 4) 验证恶意篡改清单注入 `../../escape.txt` 时恢复引擎 100% 阻止路径越界！
         bkp_same = self.db.get_backup(res_same["backup_id"])
         mpath = Path(bkp_same["manifest_path"])
-        mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+        original_manifest = mpath.read_bytes()
+        mdoc = json.loads(original_manifest)
         mdoc["files"][0]["rel_path"] = "../../evil_traversal_escape.tmp"
         mpath.write_text(json.dumps(mdoc, ensure_ascii=False), encoding="utf-8")
 
-        traversal_res = restore_from_backup(
-            db=self.db,
-            backup_rec=bkp_same,
-            all_volumes=self.engine.list_all_volumes(),
-            conflict_policy="skip",
-        )
-        self.assertFalse(traversal_res["ok"])
-        self.assertTrue(traversal_res["partial_failure"])
-        self.assertIn("越界", traversal_res["failed_items"][0]["reason"])
+        # V1.1 validates the entire archive and sidecar before any restoration.
+        with self.assertRaises(SafetyAbortError) as invalid_archive:
+            restore_from_backup(
+                db=self.db,
+                backup_rec=bkp_same,
+                all_volumes=self.engine.list_all_volumes(),
+                conflict_policy="skip",
+            )
+        self.assertEqual(invalid_archive.exception.code, "RESTORE_VERIFY_FAILED")
         self.assertFalse((self.engine.sandbox_dir.parent / "evil_traversal_escape.tmp").exists())
+        # Restore the original fixture manifest before testing normal expiration.
+        mpath.write_bytes(original_manifest)
 
         # 5) 验证重要锁定备份与过期普通备份分开管理
         self.db.update_backup(bkp_7z["backup_id"], {"important_locked": True})
@@ -606,6 +629,52 @@ class DiskTraceAcceptanceSuite(unittest.TestCase):
         self.assertEqual(actions[sched_clean["schedule_id"]], "executed_cleanup")
         self.assertEqual(actions[sched_bkp["schedule_id"]], "executed_backup")
         self.assertFalse(pip_cache_file.exists(), "授权白名单缓存应在自动备份校验后被按期清理")
+
+    def test_08_scan_pause_resume_and_file_limit(self) -> None:
+        vol = self._get_vol("vvol-isolated-data-02")
+        sample = Path(vol["mount_point"]) / "generated-scan-samples"
+        sample.mkdir()
+        for index in range(512):
+            (sample / f"sample-{index:04d}.txt").write_text(f"fixture {index}", encoding="utf-8")
+        handle = ScanTaskHandle("paused-fixture-scan", vol["volume_id"])
+        self.assertTrue(handle.pause())
+        result = []
+        thread = threading.Thread(target=lambda: result.append(scan_volume_readonly(
+            vol, self.db, handle=handle, max_files_limit=64)))
+        thread.start()
+        try:
+            time.sleep(0.15)
+            self.assertEqual(handle.status, "paused")
+            self.assertEqual(handle.scanned_files, 0)
+            self.assertTrue(handle.resume())
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result[0]["status"], "partial")
+            self.assertEqual(result[0]["total_files"], 64)
+            self.assertGreater(handle.to_dict()["files_per_second"], 0)
+        finally:
+            handle.cancel()
+            thread.join(10)
+        self.assertEqual(len(list(sample.glob("*.txt"))), 512)
+
+    def test_09_manual_aes_zip_retains_source_and_wrong_password_is_rejected(self) -> None:
+        vol = self._get_vol("vvol-isolated-data-02")
+        source = Path(vol["mount_point"]) / "manual-aes-fixture.txt"
+        content = b"temporary fixture for AES backup"
+        source.write_bytes(content)
+        backup = create_verified_backup(
+            db=self.db, source_volume=vol, all_volumes=self.engine.list_all_volumes(),
+            file_entries=[{"abs_path": str(source), "rel_path": source.name}],
+            target_dir=self.engine.get_backup_target_dir(), backup_kind="manual",
+            archive_format="zip", password="fixture-password-123", retention_days=1,
+        )
+        record = self.db.get_backup(backup["backup_id"])
+        self.assertTrue(verify_backup_archive(record, password="fixture-password-123")["ok"])
+        self.assertFalse(verify_backup_archive(record, password="wrong-fixture-password")["ok"])
+        self.assertEqual(source.read_bytes(), content)
+        purge = purge_expired_cleanup_backups(self.db, now_override=time.time() + 86400 * 30)
+        self.assertNotIn(backup["backup_id"], purge["purged"])
+        self.assertTrue(Path(record["archive_path"]).exists())
 
 
 if __name__ == "__main__":

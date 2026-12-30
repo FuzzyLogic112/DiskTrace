@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import stat
@@ -68,6 +69,7 @@ class VolumeIdentity:
     used_bytes: int
     is_virtual_test: bool = False
     drift_notice: Optional[str] = None
+    identity_verified: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -112,13 +114,11 @@ def is_file_locked(path: Path | str) -> bool:
         ctypes.c_void_p,
     ]
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    h = kernel32.CreateFileW(p, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+    h = kernel32.CreateFileW(p, GENERIC_READ, 0, None, OPEN_EXISTING, 0x00200000, None)
     if h is None or h == ctypes.c_void_p(-1).value or h == 0xFFFFFFFFFFFFFFFF:
         err = ctypes.get_last_error()
         # ERROR_SHARING_VIOLATION = 32, ERROR_LOCK_VIOLATION = 33
-        if err in (32, 33):
-            return True
-        return False
+        return True
     kernel32.CloseHandle(h)
     return False
 
@@ -126,10 +126,29 @@ def is_file_locked(path: Path | str) -> bool:
 def get_file_hardlink_info(path: Path | str, st: Optional[os.stat_result] = None) -> Tuple[int, int]:
     """返回 (st_ino, st_nlink)，用于识别同一卷上的 NTFS 硬链接，避免把硬链接误判为可双倍释放空间的重复文件"""
     try:
-        s = st or os.lstat(path)
-        return int(getattr(s, "st_ino", 0)), int(getattr(s, "st_nlink", 1))
+        # CPython's Windows DirEntry.stat() always reports zero inode/device/
+        # link-count fields. A real no-follow stat is needed before deciding
+        # that a regular file has exactly one link (Python 3.12 os documentation).
+        s = st if st is not None else os.lstat(path)
+        if os.name == "nt" and st is not None and (
+            not getattr(s, "st_ino", 0) or not getattr(s, "st_nlink", 0)
+        ):
+            s = os.stat(path, follow_symlinks=False)
+        ino, links = int(getattr(s, "st_ino", 0)), int(getattr(s, "st_nlink", 0))
+        if ino <= 0 or links < 1:
+            return 0, 0
+        if os.name == "nt":
+            # Preserve the entire unsigned NTFS file index in SQLite's signed
+            # 64-bit INTEGER. Do not truncate 128-bit filesystem IDs: treating
+            # such an identity as unknown is conservative and avoids aliases.
+            if ino >= 1 << 64:
+                return 0, 0
+            if ino >= 1 << 63:
+                ino -= 1 << 64
+        return ino, links
     except OSError:
-        return 0, 1
+        # A failed identity lookup is not evidence of a single link.
+        return 0, 0
 
 
 def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
@@ -141,8 +160,8 @@ def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str
     ps_cmd = (
         "$p = Get-Partition -ErrorAction SilentlyContinue | "
         "Select-Object DiskNumber, PartitionNumber, DriveLetter, Guid, Size; "
-        "$d = Get-PhysicalDisk -ErrorAction SilentlyContinue | "
-        "Select-Object DeviceId, FriendlyName, MediaType, BusType, Size, SerialNumber; "
+        "$d = Get-Disk -ErrorAction SilentlyContinue | "
+        "Select-Object Number, FriendlyName, MediaType, BusType, Size, SerialNumber; "
         "@{partitions=$p; disks=$d} | ConvertTo-Json -Compress -Depth 4"
     )
     try:
@@ -160,7 +179,7 @@ def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str
             if isinstance(disks, dict):
                 disks = [disks]
             for d in disks:
-                did = str(d.get("DeviceId", ""))
+                did = str(d.get("Number", ""))
                 disk_map[did] = d
             parts = data.get("partitions") or []
             if isinstance(parts, dict):
@@ -179,6 +198,14 @@ def _get_win32_volume_info(root: str) -> Tuple[str, str, str, str, int]:
     if os.name != "nt":
         return "", "LocalVolume", "NTFS", "00000000", 3
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetVolumeNameForVolumeMountPointW.argtypes=[wintypes.LPCWSTR,wintypes.LPWSTR,wintypes.DWORD]
+    kernel32.GetVolumeNameForVolumeMountPointW.restype=wintypes.BOOL
+    kernel32.GetVolumeInformationW.argtypes=[wintypes.LPCWSTR,wintypes.LPWSTR,wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),ctypes.POINTER(wintypes.DWORD),ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,wintypes.DWORD]
+    kernel32.GetVolumeInformationW.restype=wintypes.BOOL
+    kernel32.GetDriveTypeW.argtypes=[wintypes.LPCWSTR]
+    kernel32.GetDriveTypeW.restype=wintypes.UINT
     guid_buf = ctypes.create_unicode_buffer(260)
     ok_guid = kernel32.GetVolumeNameForVolumeMountPointW(root, guid_buf, 260)
     vol_guid = guid_buf.value.strip() if ok_guid else ""
@@ -188,7 +215,7 @@ def _get_win32_volume_info(root: str) -> Tuple[str, str, str, str, int]:
     serial = wintypes.DWORD(0)
     maxlen = wintypes.DWORD(0)
     flags = wintypes.DWORD(0)
-    kernel32.GetVolumeInformationW(
+    ok_info = kernel32.GetVolumeInformationW(
         root,
         vname,
         260,
@@ -199,19 +226,34 @@ def _get_win32_volume_info(root: str) -> Tuple[str, str, str, str, int]:
         64,
     )
     dtype = int(kernel32.GetDriveTypeW(root))
-    serial_hex = f"{serial.value:08X}"
+    serial_hex = f"{serial.value:08X}" if ok_info else ""
     return vol_guid, vname.value.strip(), fsname.value.strip() or "UNKNOWN", serial_hex, dtype
+
+
+def live_volume_guid_serial(path: Path) -> Tuple[str, str]:
+    """Resolve a local path to the current volume mount root, then query identity."""
+    if os.name != "nt":
+        return "", ""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    buf = ctypes.create_unicode_buffer(32768)
+    k.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    k.GetVolumePathNameW.restype = wintypes.BOOL
+    if not k.GetVolumePathNameW(str(path), buf, len(buf)):
+        return "", ""
+    guid, _, _, serial, dtype = _get_win32_volume_info(buf.value)
+    return (guid, serial) if dtype in (2, 3) else ("", "")
 
 
 def discover_system_volumes(
     virtual_volumes: Optional[List[Dict[str, Any]]] = None,
     custom_dirs: Optional[List[Dict[str, Any]]] = None,
+    include_real: bool = True,
 ) -> List[VolumeIdentity]:
     """枚举全部本机卷（只读枚举）+ 注册的隔离测试卷 + 指定自选目录"""
     results: List[VolumeIdentity] = []
-    letter_to_part, disk_map = _query_windows_physical_disks()
+    letter_to_part, disk_map = _query_windows_physical_disks() if include_real else ({}, {})
 
-    if os.name == "nt":
+    if include_real and os.name == "nt":
         bitmask = ctypes.windll.kernel32.GetLogicalDrives()
         for idx in range(26):
             if not (bitmask & (1 << idx)):
@@ -253,7 +295,8 @@ def discover_system_volumes(
                 is_supported = False
 
             clean_guid = vol_guid.strip("\\?").replace("Volume", "").strip("{}\\")
-            stable_id = f"vol-{clean_guid or letter}-{serial_hex}".lower()
+            verified = bool(vol_guid and serial_hex and serial_hex != "00000000")
+            stable_id = (f"vol-{clean_guid}-{serial_hex}" if verified else f"vol-unverified-{letter}").lower()
 
             results.append(
                 VolumeIdentity(
@@ -263,7 +306,7 @@ def discover_system_volumes(
                     label=label or (f"本地磁盘 ({letter}:)" if not is_removable else f"移动存储 ({letter}:)"),
                     fs_type=fs_type,
                     serial_hex=serial_hex,
-                    volume_guid=vol_guid or f"GUID-{letter}-{serial_hex}",
+                    volume_guid=vol_guid,
                     drive_type=dtype_key,
                     drive_type_label=dtype_label,
                     is_removable=is_removable,
@@ -276,13 +319,14 @@ def discover_system_volumes(
                     free_bytes=free_b,
                     used_bytes=used_b,
                     is_virtual_test=False,
+                    identity_verified=verified,
                 )
             )
 
     # 附加隔离测试虚拟卷（支持模拟移动硬盘、拔盘、盘符漂移、低空间等完整验收场景，不触碰真实盘清理）
     for vv in virtual_volumes or []:
         vpath = Path(vv["mount_point"])
-        online = bool(vv.get("online", True)) and vpath.exists()
+        online = bool(vv.get("online", True)) and vpath.is_dir() and not is_reparse_or_symlink(vpath)
         used_b = 0
         if online:
             for dirpath, dirnames, filenames in os.walk(vpath, followlinks=False):
@@ -320,13 +364,32 @@ def discover_system_volumes(
                 free_bytes=free_b if online else 0,
                 used_bytes=used_b,
                 is_virtual_test=True,
+                identity_verified=True,
             )
         )
 
     # 附加用户指定的自选目录
     for cd in custom_dirs or []:
         cpath = Path(cd["path"])
-        exists = cpath.exists()
+        virtual = bool(cd.get("is_virtual_test", False))
+        try:
+            from .safety import directory_identity, safe_path
+            safe_path(cpath)
+            exists = cpath.is_dir()
+            dir_identity = directory_identity(cpath)
+        except (OSError, RuntimeError):
+            exists, dir_identity = False, ""
+        if not include_real and not virtual:
+            continue
+        guid, serial = live_volume_guid_serial(cpath) if exists and not virtual else ("", "")
+        verified = virtual or bool(guid and serial and serial != "00000000" and dir_identity)
+        # Replaced/recreated folders and remounted foreign volumes must not
+        # inherit the old folder's ID or write permission.
+        stable_dir_id = str(cd["dir_id"]) if virtual else (
+            str(cd["dir_id"]) + "-" + hashlib.sha256(
+                (guid.casefold()+"|"+serial+"|"+dir_identity).encode("utf-8")
+            ).hexdigest()[:16]
+        )
         total_b, free_b, used_b = 0, 0, 0
         phys_id = "phys-custom"
         if exists:
@@ -342,13 +405,13 @@ def discover_system_volumes(
                 pass
         results.append(
             VolumeIdentity(
-                volume_id=str(cd["dir_id"]),
+                volume_id=stable_dir_id,
                 mount_point=str(cpath),
                 drive_letter=str(cd.get("alias") or cpath.name or "自选目录"),
                 label=str(cd.get("label") or f"指定目录 · {cpath.name}"),
                 fs_type="DIR-SCOPE",
-                serial_hex=str(cd.get("serial_hex", "CUSTOMDIR")),
-                volume_guid=str(cd["dir_id"]),
+                serial_hex=serial or ("CUSTOMDIR" if virtual else ""),
+                volume_guid=guid or (str(cd["dir_id"]) if virtual else ""),
                 drive_type="custom_dir",
                 drive_type_label="指定目录分析范围",
                 is_removable=False,
@@ -360,7 +423,8 @@ def discover_system_volumes(
                 total_bytes=total_b,
                 free_bytes=free_b,
                 used_bytes=used_b,
-                is_virtual_test=bool(cd.get("is_virtual_test", False)),
+                is_virtual_test=virtual,
+                identity_verified=verified,
             )
         )
 

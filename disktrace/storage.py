@@ -144,6 +144,14 @@ class StorageDB:
                     PRIMARY KEY (volume_id, rule_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS authorization_scopes (
+                    volume_id TEXT NOT NULL,
+                    rule_id TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL,
+                    paths_json TEXT NOT NULL,
+                    PRIMARY KEY(volume_id,rule_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS protected_paths (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     path_pattern TEXT NOT NULL UNIQUE,
@@ -441,7 +449,12 @@ class StorageDB:
                             drift_msgs.append(
                                 f"检测到设备更换/盘符复用：盘符 {cur_letter} 此前属于序列号 ({last_ev.get('previous_serial')})，当前为新设备 ({v['serial_hex']})，已强制重置为默认只读。"
                             )
-                    v["write_authorized"] = bool(prev["write_authorized"])
+                    # A real volume is never authorized merely because the
+                    # legacy database stored a boolean; explicit scopes are required.
+                    scope = conn.execute("SELECT 1 FROM authorization_scopes WHERE volume_id=? AND rule_id=''", (vid,)).fetchone()
+                    v["write_authorized"] = bool(prev["write_authorized"]) and (
+                        bool(v.get("is_virtual_test")) or bool(scope and v.get("identity_verified"))
+                    )
                     v["authorized_at"] = prev["authorized_at"]
                     v["drift_history"] = history
                 else:
@@ -519,6 +532,37 @@ class StorageDB:
                 "UPDATE registered_volumes SET write_authorized = ?, authorized_at = ? WHERE volume_id = ?",
                 (1 if authorized else 0, now, volume_id),
             )
+            if not authorized:
+                conn.execute("DELETE FROM authorization_scopes WHERE volume_id=?", (volume_id,))
+                conn.execute("UPDATE rule_policies SET authorized=0, previewed=0, authorized_at=NULL,previewed_at=NULL WHERE volume_id=?", (volume_id,))
+
+    def set_authorization_scope(self, volume_id: str, fingerprint: str, paths: List[Dict[str, str]],
+                                rule_id: str = "") -> None:
+        if not paths:
+            raise ValueError("Empty authorization scope")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO authorization_scopes(volume_id,rule_id,fingerprint,paths_json) VALUES(?,?,?,?) "
+                "ON CONFLICT(volume_id,rule_id) DO UPDATE SET fingerprint=excluded.fingerprint,paths_json=excluded.paths_json",
+                (volume_id, rule_id, fingerprint, json.dumps(paths, ensure_ascii=False)),
+            )
+            if not rule_id:
+                conn.execute("UPDATE registered_volumes SET write_authorized=1, authorized_at=? WHERE volume_id=?",
+                             (time.time(),volume_id))
+
+    def get_authorization_scope(self, volume_id: str, rule_id: str = "") -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM authorization_scopes WHERE volume_id=? AND rule_id=?",
+                               (volume_id,rule_id)).fetchone()
+            return {"fingerprint": row["fingerprint"], "paths": json.loads(row["paths_json"])} if row else None
+
+    def get_volume_scope(self, volume_id: str) -> List[str]:
+        scope = self.get_authorization_scope(volume_id)
+        return [p["path"] for p in scope["paths"]] if scope else []
+
+    def revoke_rule_scope(self, volume_id: str, rule_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM authorization_scopes WHERE volume_id=? AND rule_id=?", (volume_id,rule_id))
 
     # ---------------- 保护名单 ----------------
     def ensure_builtin_protected_paths(self, patterns: List[Dict[str, str]]) -> None:
@@ -574,6 +618,7 @@ class StorageDB:
                     "min_age_days": default_age_days,
                     "min_size_bytes": 0,
                     "excluded_paths": [],
+                    "scope_paths": [],
                     "total_cleaned_bytes": 0,
                     "total_cleaned_count": 0,
                     "last_cleaned_at": None,
@@ -583,6 +628,9 @@ class StorageDB:
             d["authorized"] = bool(d["authorized"])
             d["enabled"] = bool(d["enabled"])
             d["excluded_paths"] = json.loads(d.pop("excluded_paths_json", "[]"))
+            scope = conn.execute("SELECT paths_json FROM authorization_scopes WHERE volume_id=? AND rule_id=?",
+                                 (volume_id,rule_id)).fetchone()
+            d["scope_paths"] = [i["path"] for i in json.loads(scope["paths_json"])] if scope else []
             return d
 
     def upsert_rule_policy(self, volume_id: str, rule_id: str, updates: Dict[str, Any], default_age_days: int = 7) -> Dict[str, Any]:
