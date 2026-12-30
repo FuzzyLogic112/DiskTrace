@@ -13,3 +13,6 @@
 
 ### CI 首轮依赖策略
 GitHub run 52683288812 在 Windows/Linux 安装 esbuild 时由于 pnpm 11 的严格生命周期脚本策略退出。经核对锁中各平台的预构建二进制，显式拒绝仅 esbuild@0.25.12 的安装脚本（不放宽其余未核验脚本）。全新临时 checkout 的 frozen lock install 与 TypeScript/Vite build 均通过；等待云端重跑。
+
+### CI 第二轮 Windows 元数据差异
+第二轮 Linux 原始 CI 成功（含真实 Chromium 沙箱）；Windows 8/9，日周月计划用例因 Windows DirEntry.stat 缺少实际链接数返回 below_threshold。按 Python 官方 Windows 语义改为真正 no-follow stat；身份未知保守保留，不降低清理阈值。新增4项元数据回归和1项 Windows-only 普通备份校验与临时文件句柄操作集成验证。Linux 本地共14项，13通过、1 Windows-only 跳过。等待第三轮 CI。

@@ -126,10 +126,29 @@ def is_file_locked(path: Path | str) -> bool:
 def get_file_hardlink_info(path: Path | str, st: Optional[os.stat_result] = None) -> Tuple[int, int]:
     """返回 (st_ino, st_nlink)，用于识别同一卷上的 NTFS 硬链接，避免把硬链接误判为可双倍释放空间的重复文件"""
     try:
-        s = st or os.lstat(path)
-        return int(getattr(s, "st_ino", 0)), int(getattr(s, "st_nlink", 1))
+        # CPython's Windows DirEntry.stat() always reports zero inode/device/
+        # link-count fields. A real no-follow stat is needed before deciding
+        # that a regular file has exactly one link (Python 3.12 os documentation).
+        s = st if st is not None else os.lstat(path)
+        if os.name == "nt" and st is not None and (
+            not getattr(s, "st_ino", 0) or not getattr(s, "st_nlink", 0)
+        ):
+            s = os.stat(path, follow_symlinks=False)
+        ino, links = int(getattr(s, "st_ino", 0)), int(getattr(s, "st_nlink", 0))
+        if ino <= 0 or links < 1:
+            return 0, 0
+        if os.name == "nt":
+            # Preserve the entire unsigned NTFS file index in SQLite's signed
+            # 64-bit INTEGER. Do not truncate 128-bit filesystem IDs: treating
+            # such an identity as unknown is conservative and avoids aliases.
+            if ino >= 1 << 64:
+                return 0, 0
+            if ino >= 1 << 63:
+                ino -= 1 << 64
+        return ino, links
     except OSError:
-        return 0, 1
+        # A failed identity lookup is not evidence of a single link.
+        return 0, 0
 
 
 def _query_windows_physical_disks() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
