@@ -2,6 +2,8 @@
 
 **Windows x64｜原生 WebView2 桌面窗口｜免登录、无 AI、零遥测｜预发布候选**
 
+[![CI](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/ci.yml/badge.svg)](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/ci.yml) [![Windows build](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/build-windows.yml/badge.svg)](https://github.com/FuzzyLogic112/DiskTrace/actions/workflows/build-windows.yml) [![Release](https://img.shields.io/github/v/release/FuzzyLogic112/DiskTrace?include_prereleases)](https://github.com/FuzzyLogic112/DiskTrace/releases)
+
 > v1.1.0 仍以安全为第一优先级。真实磁盘默认只读；只在明确预览、授权、验证备份和再次核对文件身份后才允许受保护的操作。请先阅读 [已知限制](docs/KNOWN-ISSUES.md)，不要用个人重要数据试验预发布版本。真实硬件验收尚未完成。
 
 ![v1.1.0 实际沙箱服务截图，仅虚构磁盘数据，浏览器预览](docs/screenshots/v1.1.0-sandbox.png)
@@ -23,7 +25,7 @@
 - Setup.exe：当前用户安装，无需主动提权，不自动启用后台清理。
 - 第一次打开真实磁盘分析不代表授权清理。第一次评估建议在隔离演示完成。
 
-Windows 10/11 x64 是目标环境；WebView2 Runtime 需要在机器上已安装。云端 Windows Runner 测试不等于这两个系统版本的实机验收。已安装的个人状态与备份保存在本地，不随卸载删除。
+Windows 10/11 x64 是目标环境；WebView2 Runtime 需要在机器上已安装。v1.1.0 候选的 [Windows 原生构建与安装测试](https://github.com/FuzzyLogic112/DiskTrace/actions/runs/52683984137) 及 [Linux/Windows CI](https://github.com/FuzzyLogic112/DiskTrace/actions/runs/52683991342) 已通过。云端 Runner 测试不等于这两个系统版本的实机验收。已安装的个人状态与备份保存在本地，不随卸载删除。
 
 ## 从源码构建、隔离测试
 
